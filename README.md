@@ -178,6 +178,7 @@ interface ChannelOptions {
   peerPublicKey?: Uint8Array    // ML-DSA-87 or ML-DSA-65 key the peer must prove; needs identity
   handshakeTimeoutMs?: number   // total handshake deadline, default 30000, 0 disables
   keyUsageLimit?: number        // bytes each session key may protect, default and maximum 2^38
+  bindTranscript?: boolean      // initiator: derive keys over both hellos too; default false in 2.x
 }
 
 interface PqTlsStream extends Duplex {
@@ -253,6 +254,28 @@ secure.on('error', (err) => {
 })
 ```
 
+#### Transcript-bound keys
+
+By default the session keys come from the two shared secrets, with both X25519
+public keys as the HKDF salt. The ML-KEM encapsulation key and ciphertext are
+not in the derivation, the choice X-Wing also makes, and when both sides
+authenticate the full hellos are covered by the ML-DSA signatures. Without
+mutual authentication nothing binds the whole handshake into the keys.
+
+`bindTranscript: true` on the initiator closes that. The ClientHello asks
+(flag bit 4), the responder confirms (ServerHello bit 5), and both derive the
+keys with SHA-256(ClientHello ‖ ServerHello) in the HKDF info, after a label of
+their own. The keys then depend on every byte of both hellos, authenticated or
+not.
+
+A responder on 2.2.0 or later accepts either kind of hello. One on 2.1.0 or
+earlier cannot confirm, and the handshake fails with
+`ERR_RESPONDER_CANNOT_BIND_TRANSCRIPT`, with no fallback to unbound keys,
+which anyone able to cut the connection could otherwise force. The option is
+off by default in 2.x so that upgrading an initiator does not cut it off from
+older responders: upgrade responders to 2.2.0 first, then turn it on. A later
+major release will turn it on by default, as 2.0.0 did for ML-KEM-1024.
+
 #### Wiping secrets
 
 The handshake overwrites its ephemeral ML-KEM and X25519 secret keys and the
@@ -321,15 +344,16 @@ responderHandshake(send: SendFn, recv: RecvFn, options?: HandshakeOptions): Prom
 
 ### `KxcoPqTlsError`
 
-Thrown on handshake failure, authentication failure, or malformed frames. Three failures carry a stable `code`, all exported:
+Thrown on handshake failure, authentication failure, or malformed frames. Four failures carry a stable `code`, all exported:
 
 | `err.code` | When |
 |---|---|
 | `ERR_HANDSHAKE_TIMEOUT` | The handshake deadline passed |
 | `ERR_RESPONDER_CANNOT_READ_ML_KEM_1024` | An ML-KEM-1024 initiator got no ServerHello it could use: the connection closed, or the deadline passed, first. The original error is `err.cause`. |
 | `ERR_KEY_USAGE_LIMIT` | A session key reached its usage limit and the channel closed. Open a new one. See [The key usage limit](#the-key-usage-limit). |
+| `ERR_RESPONDER_CANNOT_BIND_TRANSCRIPT` | The initiator asked for transcript-bound keys and the responder did not confirm them: it closed, the deadline passed, or it is on 1.2.4 or earlier and ignored the request. Any original error is `err.cause`. See [Transcript-bound keys](#transcript-bound-keys). |
 
-The first two are for diagnosis. Nothing in this package retries on ML-KEM-768 when it sees one.
+The two `ERR_RESPONDER_` codes and the timeout are for diagnosis. Nothing in this package retries on ML-KEM-768, or without binding, when it sees one.
 
 ## Handshake protocol
 
@@ -338,19 +362,23 @@ ClientHello (1218 bytes, or 1602 with ML-KEM-1024):
   [1]    version = 0x01
   [1]    flags   (bit 0 = mutual_auth_requested,
                   bit 1 = the initiator signs with ML-DSA-87,
-                  bit 3 = ML-KEM-1024)
+                  bit 3 = ML-KEM-1024,
+                  bit 4 = transcript-bound keys requested)
   [1184] ML-KEM-768 ephemeral encapsulation key, or [1568] ML-KEM-1024
   [32]   X25519 ephemeral public key
 
 ServerHello (1122 bytes, or 1602 with ML-KEM-1024):
   [1]    version = 0x01
-  [1]    flags   (bits 0, 1 and 3 echo the ClientHello,
-                  bit 2 = the responder signs with ML-DSA-87)
+  [1]    flags   (bits 0, 1, 3 and 4 echo the ClientHello,
+                  bit 2 = the responder signs with ML-DSA-87,
+                  bit 5 = transcript-bound keys confirmed)
   [1088] ML-KEM-768 ciphertext, or [1568] ML-KEM-1024
   [32]   X25519 ephemeral public key
 
 Session keys: HKDF(ss_kem || ss_dh, salt = c_x25519_pk || s_x25519_pk, info = "kxco-pq-tls-v1"),
               with info = "kxco-pq-tls-v1-ml-kem-1024" for ML-KEM-1024
+              Transcript-bound (bits 4 and 5): info = "kxco-pq-tls-v1-bound" or
+              "kxco-pq-tls-v1-ml-kem-1024-bound", then SHA-256(clientHello || serverHello)
 ```
 
 The initiator chooses the ML-KEM set (NIST FIPS 203) and declares ML-KEM-1024 in bit 3 of its ClientHello. The responder answers in that set and echoes the bit. On a stream the responder reads the 1218 bytes of an ML-KEM-768 hello, then the 384 that follow when bit 3 is set; over a WebSocket the whole hello arrives as one message. Without bit 3, every message, flag and key is what 1.4.0 sends and derives.
