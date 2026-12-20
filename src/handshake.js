@@ -59,7 +59,7 @@
 import {
   generateKemKeypair, generateX25519Keypair,
   kemEncapsulate, kemDecapsulate, x25519DH,
-  deriveKeys, sealFrame, openFrame,
+  deriveKeys, sealFrame, openFrame, wipe,
   dsaSign, dsaVerify, dsaSetOf, ML_DSA_87, ML_DSA_65, sha256,
   ML_KEM_768, ML_KEM_1024,
 } from './primitives.js'
@@ -175,9 +175,12 @@ export async function initiatorHandshake(send, recv, options = {}) {
   const pinnedSet = checkPinnedKeyOption(options)
   const kemSet    = kemSetOf(options.kem)
   const deadline = withDeadline(options.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS)
+  // Secrets held outside the try so the finally can wipe them however it ends.
+  let kem, dh, ssKem, ssDh, keyC2S, keyS2C
+  let succeeded = false
   try {
-    const kem  = generateKemKeypair(kemSet)
-    const dh   = generateX25519Keypair()
+    kem  = generateKemKeypair(kemSet)
+    dh   = generateX25519Keypair()
     const flags = (!ownSet ? 0x00 : FLAG_AUTH | (ownSet === ML_DSA_87 ? FLAG_INITIATOR_87 : 0)) |
       (kemSet === ML_KEM_1024 ? FLAG_KEM_1024 : 0)
 
@@ -195,10 +198,14 @@ export async function initiatorHandshake(send, recv, options = {}) {
     const kemCt       = serverHello.slice(2, 2 + kemSet.ciphertext)
     const serverX25519 = serverHello.slice(2 + kemSet.ciphertext)
 
-    const ssKem = kemDecapsulate(kemCt, kem.secretKey, kemSet)
-    const ssDh  = x25519DH(dh.secretKey, serverX25519)
+    ssKem = kemDecapsulate(kemCt, kem.secretKey, kemSet)
+    ssDh  = x25519DH(dh.secretKey, serverX25519)
     const salt  = concat(dh.publicKey, serverX25519)
-    const { keyC2S, keyS2C } = deriveKeys(ssKem, ssDh, salt, kemSet)
+    const derived = deriveKeys(ssKem, ssDh, salt, kemSet)
+    keyC2S = derived.keyC2S
+    keyS2C = derived.keyS2C
+    // The session keys are all that is needed from here.
+    wipe(kem.secretKey, dh.secretKey, ssKem, ssDh)
 
     let peerPublicKey
     if (options.identity) {
@@ -212,9 +219,13 @@ export async function initiatorHandshake(send, recv, options = {}) {
       checkPinnedKey(peerPublicKey, options.peerPublicKey, 'initiator')
     }
 
+    succeeded = true
     return { txKey: keyC2S, rxKey: keyS2C, peerPublicKey }
   } finally {
     deadline.done()
+    // A failed handshake also wipes the session keys: nobody will use them.
+    wipe(kem?.secretKey, dh?.secretKey, ssKem, ssDh)
+    if (!succeeded) wipe(keyC2S, keyS2C)
   }
 }
 
@@ -227,6 +238,9 @@ export async function responderHandshake(send, recv, options = {}) {
   const ownSet    = identitySet(options.identity)
   const pinnedSet = checkPinnedKeyOption(options)
   const deadline = withDeadline(options.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS)
+  // Secrets held outside the try so the finally can wipe them however it ends.
+  let dh, ssKem, ssDh, keyC2S, keyS2C
+  let succeeded = false
   try {
     // Read the 1218 bytes of an ML-KEM-768 ClientHello, as 1.4.0 does. A stream
     // hands back exactly that many, so a hello that declares ML-KEM-1024 has 384
@@ -258,11 +272,17 @@ export async function responderHandshake(send, recv, options = {}) {
     const clientKemEk  = clientHello.slice(2, 2 + kemSet.publicKey)
     const clientX25519 = clientHello.slice(2 + kemSet.publicKey)
 
-    const { ciphertext, sharedSecret: ssKem } = kemEncapsulate(clientKemEk, kemSet)
-    const dh  = generateX25519Keypair()
-    const ssDh = x25519DH(dh.secretKey, clientX25519)
+    const encapsulated = kemEncapsulate(clientKemEk, kemSet)
+    const ciphertext = encapsulated.ciphertext
+    ssKem = encapsulated.sharedSecret
+    dh   = generateX25519Keypair()
+    ssDh = x25519DH(dh.secretKey, clientX25519)
     const salt = concat(clientX25519, dh.publicKey)
-    const { keyC2S, keyS2C } = deriveKeys(ssKem, ssDh, salt, kemSet)
+    const derived = deriveKeys(ssKem, ssDh, salt, kemSet)
+    keyC2S = derived.keyC2S
+    keyS2C = derived.keyS2C
+    // The session keys are all that is needed from here.
+    wipe(dh.secretKey, ssKem, ssDh)
 
     const serverFlags = ownSet === ML_DSA_87 ? flags | FLAG_RESPONDER_87 : flags
     const serverHello = buildServerHello(serverFlags, ciphertext, dh.publicKey)
@@ -278,9 +298,13 @@ export async function responderHandshake(send, recv, options = {}) {
       checkPinnedKey(peerPublicKey, options.peerPublicKey, 'responder')
     }
 
+    succeeded = true
     return { txKey: keyS2C, rxKey: keyC2S, peerPublicKey }
   } finally {
     deadline.done()
+    // A failed handshake also wipes the session keys: nobody will use them.
+    wipe(dh?.secretKey, ssKem, ssDh)
+    if (!succeeded) wipe(keyC2S, keyS2C)
   }
 }
 
