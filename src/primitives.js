@@ -17,11 +17,13 @@ const INFO_S2C  = new TextEncoder().encode('kxco-pq-tls-v1-s2c')
 export const ML_KEM_768 = Object.freeze({
   name: 'ML-KEM-768', publicKey: 1184, ciphertext: 1088, impl: mlKem,
   keygen: () => mlKem.ml_kem768.keygen(), label: PROTOCOL,
+  boundLabel: new TextEncoder().encode('kxco-pq-tls-v1-bound'),
 })
 export const ML_KEM_1024 = Object.freeze({
   name: 'ML-KEM-1024', publicKey: 1568, ciphertext: 1568, impl: mlKem1024,
   keygen: () => mlKem1024.ml_kem1024.keygen(),
   label: new TextEncoder().encode('kxco-pq-tls-v1-ml-kem-1024'),
+  boundLabel: new TextEncoder().encode('kxco-pq-tls-v1-ml-kem-1024-bound'),
 })
 
 export function generateKemKeypair(set = ML_KEM_768) {
@@ -106,17 +108,33 @@ export function x25519DH(sk, pk) {
 // Derive per-direction session keys from the two shared secrets.
 // salt = initiator_x25519_pk || responder_x25519_pk (64 bytes, transcript-bound)
 // The label is the ML-KEM set's: "kxco-pq-tls-v1" for ML-KEM-768, as in 1.4.0.
-export function deriveKeys(ssKem, ssDh, salt, set = ML_KEM_768) {
+//
+// helloDigest, when given, is SHA-256(ClientHello || ServerHello), and the info
+// becomes the set's bound label followed by it. The keys then depend on every
+// byte of both hellos: the version, the flags, the ML-KEM encapsulation key and
+// ciphertext and both X25519 keys, with or without mutual authentication. The
+// bound labels differ from the unbound ones, so the two schedules never meet.
+export function deriveKeys(ssKem, ssDh, salt, set = ML_KEM_768, helloDigest = undefined) {
+  if (helloDigest !== undefined && !(helloDigest instanceof Uint8Array && helloDigest.length === 32))
+    throw new KxcoPqTlsError('deriveKeys: helloDigest must be a 32-byte SHA-256 digest')
   const ikm = new Uint8Array(64)
   ikm.set(ssKem)
   ikm.set(ssDh, 32)
-  const base = hkdf(sha256, ikm, salt, set.label, 32)
+  const info = helloDigest === undefined ? set.label : concatBytes(set.boundLabel, helloDigest)
+  const base = hkdf(sha256, ikm, salt, info, 32)
   const keys = {
     keyC2S: hkdf(sha256, base, new Uint8Array(0), INFO_C2S, 32),
     keyS2C: hkdf(sha256, base, new Uint8Array(0), INFO_S2C, 32),
   }
   wipe(ikm, base)
   return keys
+}
+
+function concatBytes(a, b) {
+  const out = new Uint8Array(a.length + b.length)
+  out.set(a)
+  out.set(b, a.length)
+  return out
 }
 
 // Returns ciphertext with 16-byte GCM tag appended.

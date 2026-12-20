@@ -890,14 +890,14 @@ test('with mutual authentication, the ML-KEM-1024 flag flipped in flight fails t
 test('an ML-KEM-1024 hello with a flag this version does not know is refused', async () => {
   for (const kind of LINKS) {
     let link = rawLink(kind, (role, index, data) => {
-      if (role === 'initiator' && index === 0) data[1] |= 0x10
+      if (role === 'initiator' && index === 0) data[1] |= 0x20
       return data
     })
     const [, resp] = await Promise.all([
       outcome(closesOnFailure(link, initiatorHandshake(link.initiatorSend, link.initiatorRecv, { ...quick, kem: 'ml-kem-1024' }))),
       outcome(closesOnFailure(link, responderHandshake(link.responderSend, link.responderRecv, quick))),
     ])
-    assert.equal(resp.error?.message, 'ClientHello: unknown flags 0x18', kind)
+    assert.equal(resp.error?.message, 'ClientHello: unknown flags 0x28', kind)
 
     link = rawLink(kind, (role, index, data) => {
       if (role === 'responder' && index === 0) data[1] |= 0x10

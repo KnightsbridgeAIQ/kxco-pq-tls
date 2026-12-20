@@ -5,20 +5,29 @@
  *   [1]    version = 0x01
  *   [1]    flags   (bit 0 = mutual_auth_requested,
  *                   bit 1 = the initiator signs with ML-DSA-87,
- *                   bit 3 = ML-KEM-1024)
+ *                   bit 3 = ML-KEM-1024,
+ *                   bit 4 = transcript-bound keys requested)
  *   [1184] ML-KEM-768 ephemeral encap key, or [1568] ML-KEM-1024
  *   [32]   X25519 ephemeral public key
  *
  * ServerHello (1122 bytes, or 1602 with ML-KEM-1024):
  *   [1]    version = 0x01
- *   [1]    flags   (bits 0, 1 and 3 echo the ClientHello,
- *                   bit 2 = the responder signs with ML-DSA-87)
+ *   [1]    flags   (bits 0, 1, 3 and 4 echo the ClientHello,
+ *                   bit 2 = the responder signs with ML-DSA-87,
+ *                   bit 5 = the responder derived transcript-bound keys)
  *   [1088] ML-KEM-768 ciphertext, or [1568] ML-KEM-1024
  *   [32]   X25519 ephemeral public key
  *
  * Session keys: HKDF(ss_kem || ss_dh, salt=c_x25519_pk||s_x25519_pk, info="kxco-pq-tls-v1")
  * then split into keyC2S and keyS2C. With ML-KEM-1024 the info is
  * "kxco-pq-tls-v1-ml-kem-1024".
+ *
+ * Transcript-bound keys (2.2.0, the initiator's bindTranscript option): bit 4
+ * of the ClientHello asks, and bit 5 of the ServerHello confirms. The info is
+ * then "kxco-pq-tls-v1-bound" (ML-KEM-768) or "kxco-pq-tls-v1-ml-kem-1024-bound",
+ * followed by SHA-256(clientHello || serverHello), so the keys depend on every
+ * byte of both hellos, with or without mutual authentication. An initiator that
+ * asked refuses a ServerHello without bit 5; nothing falls back to unbound keys.
  *
  * The initiator chooses the ML-KEM set (FIPS 203) and the responder answers in
  * it. Without bit 3 every message, flag and key is what 1.4.0 sends and
@@ -63,7 +72,9 @@ import {
   dsaSign, dsaVerify, dsaSetOf, ML_DSA_87, ML_DSA_65, sha256,
   ML_KEM_768, ML_KEM_1024,
 } from './primitives.js'
-import { KxcoPqTlsError, ERR_HANDSHAKE_TIMEOUT, ERR_RESPONDER_CANNOT_READ_ML_KEM_1024 } from './errors.js'
+import {
+  KxcoPqTlsError, ERR_HANDSHAKE_TIMEOUT, ERR_RESPONDER_CANNOT_READ_ML_KEM_1024, ERR_RESPONDER_CANNOT_BIND_TRANSCRIPT,
+} from './errors.js'
 
 // Set in the options by wrapWebSocket, never by a caller: the transport hands
 // over one whole message per read. Not exported from the package.
@@ -78,6 +89,15 @@ const FLAG_RESPONDER_87 = 0x04   // ServerHello
 // The ML-KEM set the initiator chose, declared in the ClientHello and echoed in
 // the ServerHello. Clear for ML-KEM-768, so those hellos are what 1.4.0 sends.
 const FLAG_KEM_1024 = 0x08
+// The initiator asks for transcript-bound session keys, declared in the
+// ClientHello and echoed in the ServerHello. Clear unless `bindTranscript` is
+// set, so a hello without it is what 2.1.0 sends.
+const FLAG_BIND = 0x10
+// Set by a responder that derived transcript-bound keys, in the ServerHello
+// only. Its own bit, not the echo of FLAG_BIND: a responder on 1.2.4 or earlier
+// copies the ClientHello flags into its ServerHello without reading them, so an
+// echo alone would look like agreement from a responder that derived unbound keys.
+const FLAG_BOUND = 0x20
 const MSG_FINISHED = 0x01
 
 // The `kem` option. An initiator sends ML-KEM-1024 unless told otherwise.
@@ -174,6 +194,7 @@ export async function initiatorHandshake(send, recv, options = {}) {
   const ownSet    = identitySet(options.identity)
   const pinnedSet = checkPinnedKeyOption(options)
   const kemSet    = kemSetOf(options.kem)
+  const bind      = bindTranscriptOf(options.bindTranscript)
   const deadline = withDeadline(options.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS)
   // Secrets held outside the try so the finally can wipe them however it ends.
   let kem, dh, ssKem, ssDh, keyC2S, keyS2C
@@ -182,18 +203,28 @@ export async function initiatorHandshake(send, recv, options = {}) {
     kem  = generateKemKeypair(kemSet)
     dh   = generateX25519Keypair()
     const flags = (!ownSet ? 0x00 : FLAG_AUTH | (ownSet === ML_DSA_87 ? FLAG_INITIATOR_87 : 0)) |
-      (kemSet === ML_KEM_1024 ? FLAG_KEM_1024 : 0)
+      (kemSet === ML_KEM_1024 ? FLAG_KEM_1024 : 0) |
+      (bind ? FLAG_BIND : 0)
 
     const clientHello = buildClientHello(flags, kem.publicKey, dh.publicKey)
     await deadline.guard(send(clientHello))
 
     // The ServerHello is in the set this side chose. Its echo of that choice
     // is checked by the signatures over the transcript, as the other echoes are.
-    const serverHello = kemSet === ML_KEM_1024
-      ? await readServerHello1024(deadline, () => recv(serverHelloSize(kemSet)))
-      : await deadline.guard(recv(serverHelloSize(kemSet)))
+    const read = () => recv(serverHelloSize(kemSet))
+    const serverHello = bind
+      ? await readServerHelloBound(deadline, read)
+      : kemSet === ML_KEM_1024
+        ? await readServerHello1024(deadline, read)
+        : await deadline.guard(read())
     validateHello(serverHello, serverHelloSize(kemSet), 'ServerHello',
-      FLAG_AUTH | FLAG_INITIATOR_87 | FLAG_RESPONDER_87 | (flags & FLAG_KEM_1024))
+      FLAG_AUTH | FLAG_INITIATOR_87 | FLAG_RESPONDER_87 | (flags & FLAG_KEM_1024) |
+      (bind ? FLAG_BIND | FLAG_BOUND : 0))
+    // A responder that does not confirm derived unbound keys. Without mutual
+    // authentication nothing else would catch that before the first record, so
+    // it is checked here, and refused: there is no falling back to unbound keys.
+    if (bind && !(serverHello[1] & FLAG_BOUND))
+      throw new KxcoPqTlsError(NOT_BOUND, ERR_RESPONDER_CANNOT_BIND_TRANSCRIPT)
 
     const kemCt       = serverHello.slice(2, 2 + kemSet.ciphertext)
     const serverX25519 = serverHello.slice(2 + kemSet.ciphertext)
@@ -201,7 +232,7 @@ export async function initiatorHandshake(send, recv, options = {}) {
     ssKem = kemDecapsulate(kemCt, kem.secretKey, kemSet)
     ssDh  = x25519DH(dh.secretKey, serverX25519)
     const salt  = concat(dh.publicKey, serverX25519)
-    const derived = deriveKeys(ssKem, ssDh, salt, kemSet)
+    const derived = deriveKeys(ssKem, ssDh, salt, kemSet, bind ? helloDigest(clientHello, serverHello) : undefined)
     keyC2S = derived.keyC2S
     keyS2C = derived.keyS2C
     // The session keys are all that is needed from here.
@@ -257,7 +288,7 @@ export async function responderHandshake(send, recv, options = {}) {
     }
     const kemSet = clientHello[1] & FLAG_KEM_1024 ? ML_KEM_1024 : ML_KEM_768
     validateHello(clientHello, clientHelloSize(kemSet), 'ClientHello',
-      FLAG_AUTH | FLAG_INITIATOR_87 | FLAG_KEM_1024)
+      FLAG_AUTH | FLAG_INITIATOR_87 | FLAG_KEM_1024 | FLAG_BIND)
 
     const flags        = clientHello[1]
     // A responder given an identity authenticates every initiator, so it does
@@ -277,15 +308,21 @@ export async function responderHandshake(send, recv, options = {}) {
     ssKem = encapsulated.sharedSecret
     dh   = generateX25519Keypair()
     ssDh = x25519DH(dh.secretKey, clientX25519)
+
+    // The ServerHello echoes every ClientHello flag and, for a binding request,
+    // confirms it with FLAG_BOUND. It is built before the keys so that bound
+    // keys can cover it.
+    const bind = (flags & FLAG_BIND) !== 0
+    const serverFlags = flags | (ownSet === ML_DSA_87 ? FLAG_RESPONDER_87 : 0) | (bind ? FLAG_BOUND : 0)
+    const serverHello = buildServerHello(serverFlags, ciphertext, dh.publicKey)
+
     const salt = concat(clientX25519, dh.publicKey)
-    const derived = deriveKeys(ssKem, ssDh, salt, kemSet)
+    const derived = deriveKeys(ssKem, ssDh, salt, kemSet, bind ? helloDigest(clientHello, serverHello) : undefined)
     keyC2S = derived.keyC2S
     keyS2C = derived.keyS2C
     // The session keys are all that is needed from here.
     wipe(dh.secretKey, ssKem, ssDh)
 
-    const serverFlags = ownSet === ML_DSA_87 ? flags | FLAG_RESPONDER_87 : flags
-    const serverHello = buildServerHello(serverFlags, ciphertext, dh.publicKey)
     await deadline.guard(send(serverHello))
 
     let peerPublicKey
@@ -413,6 +450,49 @@ async function readServerHello1024(deadline, read) {
   } catch (cause) {
     const late = cause?.code === ERR_HANDSHAKE_TIMEOUT
     const err = new KxcoPqTlsError(late ? NO_SERVER_HELLO_1024 : CLOSED_AFTER_1024, ERR_RESPONDER_CANNOT_READ_ML_KEM_1024)
+    err.cause = cause
+    throw err
+  }
+}
+
+// SHA-256(ClientHello || ServerHello): the digest the Finished signatures
+// cover, and the one bound session keys are derived over.
+function helloDigest(clientHello, serverHello) {
+  return sha256.create().update(clientHello).update(serverHello).digest()
+}
+
+// The `bindTranscript` option. Checked before anything is sent, so a value
+// such as 'yes' fails here rather than quietly sending an unbound hello.
+function bindTranscriptOf(bind) {
+  if (bind === undefined || bind === false) return false
+  if (bind === true) return true
+  throw new KxcoPqTlsError(`bindTranscript must be true or false, got ${typeof bind}`)
+}
+
+// A responder on 2.1.0 or earlier does not know the binding flag. One on 1.3.0
+// to 2.1.0 refuses the hello and closes without answering; one on 1.2.4 or
+// earlier ignores the flag and answers without echoing it. Either way the
+// initiator says why, keeps the original error on `cause`, and does not fall
+// back to unbound keys, which anyone able to cut the connection could force.
+const CLOSED_AFTER_BIND =
+  'the responder closed after a hello asking for transcript-bound keys; a responder on ' +
+  'kxco-pq-tls 2.1.0 or earlier refuses that request (and one on 1.4.0 or earlier also cannot read ' +
+  'ML-KEM-1024): upgrade it to 2.2.0 or later, or leave bindTranscript off'
+const NO_SERVER_HELLO_BOUND =
+  'no valid ServerHello before the deadline after a hello asking for transcript-bound keys; ' +
+  'likely cause: a responder on kxco-pq-tls 2.1.0 or earlier: upgrade it to 2.2.0 or later, ' +
+  'or leave bindTranscript off'
+const NOT_BOUND =
+  'ServerHello: the responder did not confirm transcript-bound keys; it is on kxco-pq-tls ' +
+  '1.2.4 or earlier, which ignores the request, or the request or its confirmation was removed ' +
+  'in transit: upgrade the responder to 2.2.0 or later, or leave bindTranscript off'
+
+async function readServerHelloBound(deadline, read) {
+  try {
+    return await deadline.guard((async () => read())())
+  } catch (cause) {
+    const late = cause?.code === ERR_HANDSHAKE_TIMEOUT
+    const err = new KxcoPqTlsError(late ? NO_SERVER_HELLO_BOUND : CLOSED_AFTER_BIND, ERR_RESPONDER_CANNOT_BIND_TRANSCRIPT)
     err.cause = cause
     throw err
   }

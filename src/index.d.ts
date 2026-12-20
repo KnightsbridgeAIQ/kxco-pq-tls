@@ -81,11 +81,28 @@ export interface ChannelOptions {
    * Any other value is refused with `KxcoPqTlsError` before anything is sent.
    */
   keyUsageLimit?: number
+  /**
+   * Ask for transcript-bound session keys. Initiator only; a responder on
+   * 2.2.0 or later accepts either kind of hello and answers in kind. The keys
+   * are then derived over SHA-256(ClientHello || ServerHello) as well as the
+   * two shared secrets, so they depend on every byte of both hellos (the
+   * ML-KEM key and ciphertext, both X25519 keys, the version and the flags),
+   * with or without mutual authentication. Defaults to false in 2.x.
+   *
+   * A responder on 2.1.0 or earlier cannot agree to it, and the handshake
+   * fails with a `KxcoPqTlsError` whose code is
+   * `ERR_RESPONDER_CANNOT_BIND_TRANSCRIPT`. Nothing falls back to unbound
+   * keys. Upgrade responders to 2.2.0 first. Any value other than true or false
+   * is refused with `KxcoPqTlsError` before anything is sent.
+   */
+  bindTranscript?: boolean
 }
 
 export interface HandshakeOptions {
   /** The ML-KEM set the initiator's hello uses. Initiator only. See `ChannelOptions`. */
   kem?: KemSet
+  /** Ask for transcript-bound session keys. Initiator only. See `ChannelOptions`. */
+  bindTranscript?: boolean
   identity?: PqIdentity
   /** The ML-DSA-87 or ML-DSA-65 public key the peer must prove. See `ChannelOptions`. */
   peerPublicKey?: Uint8Array | Buffer
@@ -181,7 +198,9 @@ export class KxcoPqTlsError extends Error {
    * Present only where a caller may reasonably branch on the failure:
    * `ERR_KXCO_PQ_TLS_HANDSHAKE_TIMEOUT` for the handshake deadline, and
    * `ERR_KXCO_PQ_TLS_RESPONDER_CANNOT_READ_ML_KEM_1024` when an ML-KEM-1024
-   * initiator got no ServerHello it could use, and
+   * initiator got no ServerHello it could use,
+   * `ERR_KXCO_PQ_TLS_RESPONDER_CANNOT_BIND_TRANSCRIPT` when a responder did not
+   * confirm transcript-bound keys, and
    * `ERR_KXCO_PQ_TLS_KEY_USAGE_LIMIT` when a session key reached its usage limit.
    */
   code?: string
@@ -197,6 +216,14 @@ export const ERR_HANDSHAKE_TIMEOUT: 'ERR_KXCO_PQ_TLS_HANDSHAKE_TIMEOUT'
  * and the channel was closed. Open a new channel.
  */
 export const ERR_KEY_USAGE_LIMIT: 'ERR_KXCO_PQ_TLS_KEY_USAGE_LIMIT'
+
+/**
+ * `err.code` when an initiator asked for transcript-bound keys
+ * (`bindTranscript`) and the responder did not confirm them: it closed, the
+ * deadline passed, or its ServerHello lacked the confirmation. The likely
+ * cause is a responder on 2.1.0 or earlier. Any original error is `err.cause`.
+ */
+export const ERR_RESPONDER_CANNOT_BIND_TRANSCRIPT: 'ERR_KXCO_PQ_TLS_RESPONDER_CANNOT_BIND_TRANSCRIPT'
 
 /**
  * `err.code` when an ML-KEM-1024 initiator got no ServerHello it could use:
