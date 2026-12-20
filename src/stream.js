@@ -1,6 +1,6 @@
 import { Duplex } from 'node:stream'
 import { initiatorHandshake, responderHandshake } from './handshake.js'
-import { sealFrame, openFrame } from './primitives.js'
+import { sealFrame, openFrame, wipe, recordUsage, keyUsageLimitOf, keyUsageLimitError } from './primitives.js'
 import { KxcoPqTlsError } from './errors.js'
 
 /**
@@ -10,12 +10,15 @@ import { KxcoPqTlsError } from './errors.js'
  * options.role     — 'initiator' | 'responder'  (required)
  * options.identity: { publicKey, secretKey }, ML-DSA-87 or ML-DSA-65 (optional, mutual auth)
  * options.peerPublicKey: the ML-DSA-87 or ML-DSA-65 public key the peer must prove (optional)
+ * options.keyUsageLimit: bytes each session key may protect before the channel
+ *   closes with ERR_KEY_USAGE_LIMIT (optional; default and maximum 2^38)
  *
  * The stream's peerPublicKey is the key the peer proved, or undefined without
  * mutual auth.
  */
 export async function wrapStream(socket, options = {}) {
   if (!options.role) throw new KxcoPqTlsError('wrapStream: options.role is required')
+  const usageLimit = keyUsageLimitOf(options)
 
   // Handshake messages have fixed known sizes so no framing needed.
   const send = (data) => new Promise((res, rej) =>
@@ -36,7 +39,7 @@ export async function wrapStream(socket, options = {}) {
     throw err
   }
 
-  return new PqTlsStream(socket, keys.txKey, keys.rxKey, keys.peerPublicKey)
+  return new PqTlsStream(socket, keys.txKey, keys.rxKey, keys.peerPublicKey, usageLimit)
 }
 
 // ---------------------------------------------------------------------------
@@ -44,7 +47,7 @@ export async function wrapStream(socket, options = {}) {
 // ---------------------------------------------------------------------------
 
 class PqTlsStream extends Duplex {
-  constructor(socket, txKey, rxKey, peerPublicKey) {
+  constructor(socket, txKey, rxKey, peerPublicKey, usageLimit) {
     super()
     this.peerPublicKey = peerPublicKey
     this._socket = socket
@@ -55,8 +58,13 @@ class PqTlsStream extends Duplex {
     this._txSeq  = peerPublicKey === undefined ? 0 : 1
     this._rxSeq  = this._txSeq
     this._buf    = Buffer.alloc(0)
+    // Bytes counted against each key's usage limit (see recordUsage).
+    this._limit  = usageLimit
+    this._txUsed = 0
+    this._rxUsed = 0
+    this._onSocketData = (chunk) => this._onData(chunk)
 
-    socket.on('data',  (chunk) => this._onData(chunk))
+    socket.on('data',  this._onSocketData)
     socket.once('end', ()      => this.push(null))
     socket.once('error', (err) => this.destroy(err))
     this.once('finish', ()     => socket.end())
@@ -66,7 +74,12 @@ class PqTlsStream extends Duplex {
   }
 
   _write(chunk, _enc, cb) {
-    const ct = sealFrame(this._txKey, this._txSeq++, Buffer.from(chunk))
+    const plain = Buffer.from(chunk)
+    const cost  = recordUsage(plain.length)
+    // Refused before sealing: nothing is ever encrypted past the limit.
+    if (this._txUsed + cost > this._limit) { cb(keyUsageLimitError('send')); return }
+    this._txUsed += cost
+    const ct = sealFrame(this._txKey, this._txSeq++, plain)
     const hdr = Buffer.allocUnsafe(4)
     hdr.writeUInt32BE(ct.length, 0)
     this._socket.write(Buffer.concat([hdr, ct]), cb)
@@ -77,12 +90,18 @@ class PqTlsStream extends Duplex {
   _read() { this._socket.resume() }
 
   _onData(chunk) {
+    if (this.destroyed) return
     this._buf = Buffer.concat([this._buf, chunk])
     while (this._buf.length >= 4) {
       const frameLen = this._buf.readUInt32BE(0)
       if (this._buf.length < 4 + frameLen) break
       const ct = this._buf.slice(4, 4 + frameLen)
       this._buf = this._buf.slice(4 + frameLen)
+      // A record's plaintext is its ciphertext less the 16-byte tag, so this
+      // is the cost the sender counted. A peer that does not stop is refused.
+      const cost = recordUsage(Math.max(0, frameLen - 16))
+      if (this._rxUsed + cost > this._limit) { this.destroy(keyUsageLimitError('receive')); return }
+      this._rxUsed += cost
       let plain
       try {
         plain = openFrame(this._rxKey, this._rxSeq++, ct)
@@ -92,6 +111,18 @@ class PqTlsStream extends Duplex {
       }
       if (!this.push(Buffer.from(plain))) this._socket.pause()
     }
+  }
+
+  // Runs once, however the channel ends: an error, destroy(), or both
+  // directions finished. The keys are wiped and the socket is no longer read.
+  // On an error the socket is destroyed too, since nothing more can be said
+  // on it; a clean finish has already ended it, and that is left to flush.
+  _destroy(err, cb) {
+    this._socket.off('data', this._onSocketData)
+    wipe(this._txKey, this._rxKey)
+    this._buf = Buffer.alloc(0)
+    if (err) this._socket.destroy()
+    cb(err)
   }
 }
 

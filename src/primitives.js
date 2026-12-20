@@ -4,7 +4,7 @@ import { hkdf } from '@noble/hashes/hkdf.js'
 import { sha256 } from '@noble/hashes/sha2.js'
 import { gcm } from '@noble/ciphers/aes.js'
 import { randomBytes } from '@noble/ciphers/utils.js'
-import { KxcoPqTlsError } from './errors.js'
+import { KxcoPqTlsError, ERR_KEY_USAGE_LIMIT } from './errors.js'
 
 const PROTOCOL = new TextEncoder().encode('kxco-pq-tls-v1')
 const INFO_C2S  = new TextEncoder().encode('kxco-pq-tls-v1-c2s')
@@ -36,11 +36,67 @@ export function generateX25519Keypair() {
 
 export function kemEncapsulate(publicKey, set = ML_KEM_768) {
   const { ciphertext, sharedSecret } = set.impl.encapsulate(new Uint8Array(publicKey))
-  return { ciphertext: new Uint8Array(ciphertext), sharedSecret: new Uint8Array(sharedSecret) }
+  const result = { ciphertext: new Uint8Array(ciphertext), sharedSecret: new Uint8Array(sharedSecret) }
+  wipe(sharedSecret)
+  return result
 }
 
 export function kemDecapsulate(ciphertext, secretKey, set = ML_KEM_768) {
-  return new Uint8Array(set.impl.decapsulate(new Uint8Array(ciphertext), new Uint8Array(secretKey)))
+  const secretCopy = new Uint8Array(secretKey)
+  const sharedSecret = set.impl.decapsulate(new Uint8Array(ciphertext), secretCopy)
+  const result = new Uint8Array(sharedSecret)
+  wipe(secretCopy, sharedSecret)
+  return result
+}
+
+/**
+ * Overwrite secret bytes with zeros. Best effort: it clears the arrays this
+ * package holds, not copies the runtime or a dependency may have made, and a
+ * garbage-collected runtime gives no stronger guarantee. Anything that is not
+ * a Uint8Array, including undefined and null, is skipped.
+ */
+export function wipe(...arrays) {
+  for (const a of arrays) if (a instanceof Uint8Array) a.fill(0)
+}
+
+// ---------------------------------------------------------------------------
+// AES-256-GCM usage limit per session key
+// ---------------------------------------------------------------------------
+
+// Every record costs the AES blocks it encrypts plus one for the tag, counted
+// in bytes: 16 * (ceil(length / 16) + 1). Counting blocks rather than bytes
+// means a stream of tiny records is bounded too.
+//
+// The default is 2^38 bytes (256 GiB), 2^34 blocks, per key and so per
+// direction. RFC 8446 section 5.5 allows AES-GCM 2^24.5 full-size records
+// (2^14 bytes, 2^10 + 1 blocks each), about 2^34.5 blocks, per key for a
+// safety margin of about 2^-57. The default stays under that. A channel that
+// reaches it closes with ERR_KEY_USAGE_LIMIT; open a new one, which runs a new
+// handshake and so gets new keys.
+export const DEFAULT_KEY_USAGE_LIMIT = 2 ** 38
+export const MIN_KEY_USAGE_LIMIT = 32  // one empty record
+
+/** The cost of one record of `length` plaintext bytes against the limit. */
+export function recordUsage(length) {
+  return 16 * (Math.ceil(length / 16) + 1)
+}
+
+/** The limit `options.keyUsageLimit` asks for, checked, or the default. */
+export function keyUsageLimitOf(options = {}) {
+  const limit = options.keyUsageLimit
+  if (limit === undefined) return DEFAULT_KEY_USAGE_LIMIT
+  if (!Number.isSafeInteger(limit) || limit < MIN_KEY_USAGE_LIMIT || limit > DEFAULT_KEY_USAGE_LIMIT)
+    throw new KxcoPqTlsError(
+      `keyUsageLimit must be an integer from ${MIN_KEY_USAGE_LIMIT} to ${DEFAULT_KEY_USAGE_LIMIT} (2^38) bytes`,
+    )
+  return limit
+}
+
+export function keyUsageLimitError(direction) {
+  return new KxcoPqTlsError(
+    `${direction}: this channel's session key has reached its usage limit; open a new channel`,
+    ERR_KEY_USAGE_LIMIT,
+  )
 }
 
 export function x25519DH(sk, pk) {
@@ -55,10 +111,12 @@ export function deriveKeys(ssKem, ssDh, salt, set = ML_KEM_768) {
   ikm.set(ssKem)
   ikm.set(ssDh, 32)
   const base = hkdf(sha256, ikm, salt, set.label, 32)
-  return {
+  const keys = {
     keyC2S: hkdf(sha256, base, new Uint8Array(0), INFO_C2S, 32),
     keyS2C: hkdf(sha256, base, new Uint8Array(0), INFO_S2C, 32),
   }
+  wipe(ikm, base)
+  return keys
 }
 
 // Returns ciphertext with 16-byte GCM tag appended.
