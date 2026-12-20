@@ -1,5 +1,18 @@
 # Changelog
 
+## 2.2.0 (2026-12-20)
+
+**Transcript-bound session keys, `bindTranscript`.** The session keys came from the two shared secrets, with both X25519 public keys as the HKDF salt. When both sides authenticate, the ML-DSA signatures cover the full hellos, but without mutual authentication nothing bound the whole handshake into the keys. With `bindTranscript: true` on the initiator, the HKDF info becomes a label of its own followed by SHA-256(ClientHello || ServerHello), so the keys depend on every byte of both hellos: the version, the flags, the ML-KEM encapsulation key and ciphertext, and both X25519 keys. Raised in #42.
+
+- **On the wire.** ClientHello flag bit 4 asks for binding. The responder echoes it and confirms with ServerHello bit 5. The labels are `kxco-pq-tls-v1-bound` for ML-KEM-768 and `kxco-pq-tls-v1-ml-kem-1024-bound` for ML-KEM-1024, so bound and unbound key schedules never meet.
+- **A confirmation bit, not just the echo.** A responder on 1.2.4 or earlier copies the ClientHello flags into its ServerHello without reading them. An echo alone would look like agreement from a responder that derived unbound keys, so the initiator requires bit 5.
+- **No fallback.** An initiator that asked refuses a ServerHello without the confirmation, and a closed connection or a passed deadline while it waits, with `KxcoPqTlsError` code `ERR_RESPONDER_CANNOT_BIND_TRANSCRIPT`, newly exported, keeping any original error on `cause`. A fallback to unbound keys would be a downgrade anyone able to cut the connection could force. Removing the request or the confirmation in transit is refused, and so is adding the request to a hello that did not make it.
+- **Responders accept both.** A responder on 2.2.0 answers a bound hello with bound keys and any other hello exactly as 2.1.0 does.
+- **Off by default in 2.x.** A responder on 2.1.0 or earlier cannot confirm, so turning it on by default would cut every upgraded initiator off from older responders. Upgrade responders to 2.2.0, then set `bindTranscript: true`. A later major release turns it on by default, as 2.0.0 did for ML-KEM-1024 after 1.5.0 responders could read it.
+- **Unchanged without the option.** An initiator that does not set it sends the hellos 2.1.0 sends and derives the same keys.
+- **Tests.** `test/binding.test.js` adds 13: the bound derivation against a direct HKDF computation for both ML-KEM sets; bound handshakes in every combination of ML-KEM set and identity; the request or confirmation removed or added in transit; the option checked before anything is sent; a bound initiator against the 1.4.0 and 1.2.4 releases from npm; and a 1.4.0 initiator against this responder. The test that used flag bit 4 as an unknown flag now uses bit 5 of the ClientHello.
+
+
 ## 2.1.0 (2026-12-20)
 
 The wire protocol is unchanged: 2.1.0 connects to every version 2.0.1 connects to, and derives the same keys.
