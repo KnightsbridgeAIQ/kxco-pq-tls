@@ -1,5 +1,30 @@
 # Changelog
 
+## 2.1.0 (2026-12-20)
+
+The wire protocol is unchanged: 2.1.0 connects to every version 2.0.1 connects to, and derives the same keys.
+
+**Each session key has a usage limit.** A channel used one AES-256-GCM key each way for as long as it stayed open, with nothing to bound how much it protected. A record now costs 16 × (⌈length / 16⌉ + 1) bytes, its AES blocks plus one for the tag, against a limit of 2^38 bytes (256 GiB, 2^34 blocks) per key. That is under the AES-GCM figure in RFC 8446 section 5.5, 2^24.5 full-size records or about 2^34.5 blocks. Counting blocks bounds a stream of tiny records as well as large ones.
+
+- A send that would pass the limit is refused before anything is encrypted, and a peer that sends past it is cut off. The channel closes with `KxcoPqTlsError` code `ERR_KEY_USAGE_LIMIT`, newly exported. Open a new channel: its handshake makes new keys.
+- `keyUsageLimit`, a new option to `wrapStream` and `wrapWebSocket`, sets a lower limit. It takes an integer from 32 to 2^38; anything else is refused before anything is sent.
+- In-band rekeying, which would keep a channel open past the limit, would change the protocol and is not in this release.
+
+**Secrets are wiped.** Best effort, since a garbage-collected runtime and the dependencies may hold copies this package cannot reach.
+
+- The handshake overwrites its ephemeral ML-KEM and X25519 secret keys and both shared secrets once the session keys are derived, and the session keys as well if the handshake then fails. `deriveKeys` overwrites its intermediate key material.
+- A stream overwrites its session keys when it closes, is destroyed or fails.
+- A `PqTlsWebSocket` overwrites its sending key on `close()`, and its receiving key when the WebSocket closes, so messages the peer sent before it saw the close are still delivered.
+- `initiatorHandshake` and `responderHandshake` return their session keys to the caller, who wipes them.
+
+**Behaviour changes.**
+
+- A stream that fails after the handshake, on a frame that does not authenticate, a socket error or the usage limit, now destroys its socket. Before, the socket was left open after the channel had failed.
+- `PqTlsWebSocket.send()` after `close()` throws `KxcoPqTlsError`. Before, it encrypted a frame and handed it to the closing WebSocket, which dropped it or failed.
+
+**Tests.** `test/limits.test.js` adds 17: the record cost and the limit's bounds; that the default is under the RFC 8446 figure; that `deriveKeys` gives the same keys as before; the limit enforced exactly, sending and receiving, over streams and WebSockets; and the keys wiped after a clean close, a failure and `close()`.
+
+
 ## 2.0.1 (2026-10-29)
 
 Dependencies and documentation. No source file changed and the API is the same.

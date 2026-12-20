@@ -67,6 +67,20 @@ export interface ChannelOptions {
    * stalls rather than failing. This bounds that wait.
    */
   handshakeTimeoutMs?: number
+  /**
+   * How much each session key may protect, in bytes, before the channel
+   * closes. Each record costs 16 * (ceil(length / 16) + 1): its AES blocks
+   * plus one for the tag, so many small records count too. Defaults to, and
+   * may not exceed, 2^38 (256 GiB, 2^34 AES blocks) per direction, under the
+   * AES-GCM figure in RFC 8446 section 5.5. At least 32.
+   *
+   * A send that would pass the limit is refused before anything is
+   * encrypted, and a peer that sends past it is cut off. Either way the
+   * channel closes with a `KxcoPqTlsError` whose code is
+   * `ERR_KEY_USAGE_LIMIT`. Open a new channel: its handshake makes new keys.
+   * Any other value is refused with `KxcoPqTlsError` before anything is sent.
+   */
+  keyUsageLimit?: number
 }
 
 export interface HandshakeOptions {
@@ -121,6 +135,10 @@ export function wrapWebSocket(ws: unknown, options: ChannelOptions): Promise<PqT
 /**
  * Encrypted WebSocket wrapper returned by `wrapWebSocket`.
  * Emits `message`, `close`, and `error` events.
+ *
+ * `close()` wipes the sending key at once; messages the peer sent before it
+ * saw the close are still delivered, and the receiving key is wiped when the
+ * WebSocket reports it has closed. `send()` after `close()` throws.
  */
 export declare class PqTlsWebSocket extends EventEmitter {
   /** The ML-DSA-87 or ML-DSA-65 public key the peer proved, or `undefined` without mutual authentication. */
@@ -163,7 +181,8 @@ export class KxcoPqTlsError extends Error {
    * Present only where a caller may reasonably branch on the failure:
    * `ERR_KXCO_PQ_TLS_HANDSHAKE_TIMEOUT` for the handshake deadline, and
    * `ERR_KXCO_PQ_TLS_RESPONDER_CANNOT_READ_ML_KEM_1024` when an ML-KEM-1024
-   * initiator got no ServerHello it could use.
+   * initiator got no ServerHello it could use, and
+   * `ERR_KXCO_PQ_TLS_KEY_USAGE_LIMIT` when a session key reached its usage limit.
    */
   code?: string
   /** The original error, on an `ERR_KXCO_PQ_TLS_RESPONDER_CANNOT_READ_ML_KEM_1024` failure. */
@@ -172,6 +191,12 @@ export class KxcoPqTlsError extends Error {
 
 /** `err.code` on a handshake that exceeded its deadline. */
 export const ERR_HANDSHAKE_TIMEOUT: 'ERR_KXCO_PQ_TLS_HANDSHAKE_TIMEOUT'
+
+/**
+ * `err.code` when a session key reached its usage limit (`keyUsageLimit`)
+ * and the channel was closed. Open a new channel.
+ */
+export const ERR_KEY_USAGE_LIMIT: 'ERR_KXCO_PQ_TLS_KEY_USAGE_LIMIT'
 
 /**
  * `err.code` when an ML-KEM-1024 initiator got no ServerHello it could use:
