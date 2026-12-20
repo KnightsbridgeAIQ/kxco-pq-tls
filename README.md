@@ -177,6 +177,7 @@ interface ChannelOptions {
   identity?: { publicKey: Uint8Array, secretKey: Uint8Array }  // ML-DSA-87 or ML-DSA-65 keypair
   peerPublicKey?: Uint8Array    // ML-DSA-87 or ML-DSA-65 key the peer must prove; needs identity
   handshakeTimeoutMs?: number   // total handshake deadline, default 30000, 0 disables
+  keyUsageLimit?: number        // bytes each session key may protect, default and maximum 2^38
 }
 
 interface PqTlsStream extends Duplex {
@@ -227,6 +228,44 @@ deadline explanation never fires: the call waits until the transport closes,
 and then fails with the close error. See
 [Version compatibility](#version-compatibility).
 
+#### The key usage limit
+
+A channel uses one AES-256-GCM key each way for as long as it is open, and
+AES-GCM's security margin shrinks with the amount it protects under one key.
+So each key has a budget. A record costs its AES blocks plus one for the tag,
+16 × (⌈length / 16⌉ + 1) bytes, which bounds a stream of tiny records as well
+as large ones. The default, and the most `keyUsageLimit` accepts, is 2^38
+bytes (256 GiB, 2^34 blocks) in each direction. That is under the AES-GCM
+figure in [RFC 8446 section 5.5](https://www.rfc-editor.org/rfc/rfc8446#section-5.5):
+2^24.5 full-size records, about 2^34.5 blocks.
+
+A send that would pass the limit is refused before anything is encrypted, and
+a peer that sends past it is cut off. Either way the channel closes with a
+`KxcoPqTlsError` whose code is `ERR_KEY_USAGE_LIMIT`. Open a new channel: its
+handshake makes new keys. A long-lived link that may carry that much should
+plan to reconnect, or set a lower `keyUsageLimit` to reconnect sooner.
+
+```js
+import { wrapStream, ERR_KEY_USAGE_LIMIT } from 'kxco-pq-tls'
+
+secure.on('error', (err) => {
+  if (err.code === ERR_KEY_USAGE_LIMIT) reconnect()
+})
+```
+
+#### Wiping secrets
+
+The handshake overwrites its ephemeral ML-KEM and X25519 secret keys and the
+two shared secrets with zeros once the session keys are derived, and the
+session keys too if the handshake then fails. A channel's session keys are
+overwritten when it closes: a stream once both directions have finished, or when it is
+destroyed or fails; a
+`PqTlsWebSocket` when the WebSocket closes. This is best effort. It clears the
+copies this package holds, not any a dependency or the JavaScript runtime may
+have made, and a garbage-collected runtime gives no stronger guarantee.
+`initiatorHandshake` and `responderHandshake` hand their session keys to you,
+so wiping those is yours to do.
+
 ### `wrapWebSocket(ws, options)` → `Promise<PqTlsWebSocket>`
 
 Wraps a WebSocket with a post-quantum secure channel. Compatible with the `ws` npm package (Node.js) and the native `WebSocket` API (Cloudflare Workers, browsers, Node.js 22+). Resolves to a `PqTlsWebSocket` once the handshake completes.
@@ -248,6 +287,10 @@ class PqTlsWebSocket extends EventEmitter {
 ```
 
 Emits: `message` (Buffer), `close` (code, reason), `error` (Error).
+
+`close()` wipes the sending key at once, and `send()` after it throws.
+Messages the peer sent before it saw the close are still delivered; the
+receiving key is wiped when the WebSocket reports it has closed.
 
 ### `initiatorHandshake(send, recv, options?)` → `Promise<SessionKeys>`
 
@@ -278,14 +321,15 @@ responderHandshake(send: SendFn, recv: RecvFn, options?: HandshakeOptions): Prom
 
 ### `KxcoPqTlsError`
 
-Thrown on handshake failure, authentication failure, or malformed frames. Two failures carry a stable `code`, both exported:
+Thrown on handshake failure, authentication failure, or malformed frames. Three failures carry a stable `code`, all exported:
 
 | `err.code` | When |
 |---|---|
 | `ERR_HANDSHAKE_TIMEOUT` | The handshake deadline passed |
 | `ERR_RESPONDER_CANNOT_READ_ML_KEM_1024` | An ML-KEM-1024 initiator got no ServerHello it could use: the connection closed, or the deadline passed, first. The original error is `err.cause`. |
+| `ERR_KEY_USAGE_LIMIT` | A session key reached its usage limit and the channel closed. Open a new one. See [The key usage limit](#the-key-usage-limit). |
 
-The codes are for diagnosis. Nothing in this package retries on ML-KEM-768 when it sees one.
+The first two are for diagnosis. Nothing in this package retries on ML-KEM-768 when it sees one.
 
 ## Handshake protocol
 
@@ -315,7 +359,7 @@ If mutual authentication is requested, both sides exchange a `Finished` frame (e
 
 Each side declares its parameter set in the hello it sends, so the peer knows the size of the `Finished` frame before it decrypts it: 7220 bytes for ML-DSA-87 and 5262 for ML-DSA-65, plus a 16-byte tag. Both hellos are inside the signed transcript, so each signature also covers the set each side declared, and the ML-KEM set: an ML-KEM bit changed in flight fails the `Finished` check. A `Finished` frame of the wrong size for its sender's declared set is refused, a pinned `peerPublicKey` fixes the set the peer must declare, and a hello carrying a flag this version does not know is refused. With ML-DSA-65 at both ends the set flags are clear and every message has the layout and flags 1.2.4 sends.
 
-Session encryption uses AES-256-GCM with a per-message sequence number as the nonce. After mutual authentication the Finished frames take sequence 0 in each direction and records start at 1, so no nonce repeats under a key.
+Session encryption uses AES-256-GCM with a per-message sequence number as the nonce. After mutual authentication the Finished frames take sequence 0 in each direction and records start at 1, so no nonce repeats under a key. Each key protects at most `keyUsageLimit` bytes, 2^38 by default, before the channel closes; see [The key usage limit](#the-key-usage-limit).
 
 ## Version compatibility
 

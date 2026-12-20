@@ -12,6 +12,13 @@ export class KxcoPqTlsError extends Error {
   }
 }
 
+/**
+ * A session key reached its usage limit (see `keyUsageLimit`), so the channel
+ * was closed rather than encrypt or accept more under that key. Open a new
+ * channel: its handshake makes new keys.
+ */
+export const ERR_KEY_USAGE_LIMIT = 'ERR_KXCO_PQ_TLS_KEY_USAGE_LIMIT'
+
 /** The handshake did not complete within its deadline. */
 export const ERR_HANDSHAKE_TIMEOUT = 'ERR_KXCO_PQ_TLS_HANDSHAKE_TIMEOUT'
 

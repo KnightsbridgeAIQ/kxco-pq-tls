@@ -1,6 +1,6 @@
 import { EventEmitter } from 'node:events'
 import { initiatorHandshake, responderHandshake, MESSAGE_TRANSPORT } from './handshake.js'
-import { sealFrame, openFrame } from './primitives.js'
+import { sealFrame, openFrame, wipe, recordUsage, keyUsageLimitOf, keyUsageLimitError } from './primitives.js'
 import { KxcoPqTlsError } from './errors.js'
 
 /**
@@ -13,12 +13,15 @@ import { KxcoPqTlsError } from './errors.js'
  * options.role     — 'initiator' | 'responder'  (required)
  * options.identity: { publicKey, secretKey }, ML-DSA-87 or ML-DSA-65 (optional, mutual auth)
  * options.peerPublicKey: the ML-DSA-87 or ML-DSA-65 public key the peer must prove (optional)
+ * options.keyUsageLimit: bytes each session key may protect before the channel
+ *   closes with ERR_KEY_USAGE_LIMIT (optional; default and maximum 2^38)
  *
  * The channel's peerPublicKey is the key the peer proved, or undefined without
  * mutual auth.
  */
 export async function wrapWebSocket(ws, options = {}) {
   if (!options.role) throw new KxcoPqTlsError('wrapWebSocket: options.role is required')
+  const usageLimit = keyUsageLimitOf(options)
 
   // A native WebSocket hands over binary messages as a Blob by default, which
   // cannot be read in order without waiting on each one. Ask for ArrayBuffers.
@@ -48,7 +51,7 @@ export async function wrapWebSocket(ws, options = {}) {
     inbox.stop()
   }
 
-  const channel = new PqTlsWebSocket(ws, keys.txKey, keys.rxKey, keys.peerPublicKey)
+  const channel = new PqTlsWebSocket(ws, keys.txKey, keys.rxKey, keys.peerPublicKey, usageLimit)
   // A message can arrive in the same turn as the last handshake message,
   // before the caller has attached a listener to the channel it is about to
   // receive. Hold it until the caller's code after `await wrapWebSocket()` has
@@ -62,7 +65,7 @@ export async function wrapWebSocket(ws, options = {}) {
 // ---------------------------------------------------------------------------
 
 export class PqTlsWebSocket extends EventEmitter {
-  constructor(ws, txKey, rxKey, peerPublicKey) {
+  constructor(ws, txKey, rxKey, peerPublicKey, usageLimit) {
     super()
     this.peerPublicKey = peerPublicKey
     this._ws    = ws
@@ -73,13 +76,18 @@ export class PqTlsWebSocket extends EventEmitter {
     this._txSeq = peerPublicKey === undefined ? 0 : 1
     this._rxSeq = this._txSeq
     this._held  = null  // messages waiting for _deliverLater, in arrival order
+    // Bytes counted against each key's usage limit (see recordUsage). Each key
+    // is wiped and set to null once its direction is finished with.
+    this._limit  = usageLimit
+    this._txUsed = 0
+    this._rxUsed = 0
 
     const onMsg = (data) => {
       if (this._held) this._held.push(data)
       else this._receive(data)
     }
 
-    const onClose  = (code, reason) => this.emit('close', code, reason)
+    const onClose  = (code, reason) => { this._wipeKeys(); this.emit('close', code, reason) }
     const onError  = (err)          => this.emit('error', err)
 
     // Support both ws (Node.js) and native WebSocket (Workers/browser) event APIs
@@ -89,14 +97,26 @@ export class PqTlsWebSocket extends EventEmitter {
       ws.on('error',   onError)
     } else {
       ws.addEventListener('message', (e) => onMsg(e.data))
-      ws.addEventListener('close',   (e) => this.emit('close', e.code, e.reason))
+      ws.addEventListener('close',   (e) => onClose(e.code, e.reason))
       ws.addEventListener('error',   (e) => this.emit('error', e))
     }
   }
 
   _receive(data) {
+    // Shut by the usage limit, or closed: nothing more is read.
+    if (this._rxKey === null) return
+    const ct = toBuffer(data)
+    // A record's plaintext is its ciphertext less the 16-byte tag, so this is
+    // the cost the sender counted. A peer that does not stop is refused.
+    const cost = recordUsage(Math.max(0, ct.length - 16))
+    if (this._rxUsed + cost > this._limit) {
+      this._shut()
+      this.emit('error', keyUsageLimitError('receive'))
+      return
+    }
+    this._rxUsed += cost
     try {
-      const plain = openFrame(this._rxKey, this._rxSeq++, toBuffer(data))
+      const plain = openFrame(this._rxKey, this._rxSeq++, ct)
       this.emit('message', Buffer.from(plain))
     } catch (err) {
       this.emit('error', err)
@@ -113,11 +133,40 @@ export class PqTlsWebSocket extends EventEmitter {
   }
 
   send(data) {
-    const ct = sealFrame(this._txKey, this._txSeq++, toBuffer(data))
+    if (this._txKey === null) throw new KxcoPqTlsError('send: the channel is closed')
+    const plain = toBuffer(data)
+    const cost  = recordUsage(plain.length)
+    // Refused before sealing: nothing is ever encrypted past the limit.
+    if (this._txUsed + cost > this._limit) {
+      this._shut()
+      throw keyUsageLimitError('send')
+    }
+    this._txUsed += cost
+    const ct = sealFrame(this._txKey, this._txSeq++, plain)
     wsSend(this._ws, ct)
   }
 
-  close(code, reason) { this._ws.close(code, reason) }
+  // Nothing more is sent, so the sending key goes now. Messages the peer sent
+  // before it saw the close still arrive, so the receiving key stays until the
+  // WebSocket reports it has closed.
+  close(code, reason) {
+    wipe(this._txKey)
+    this._txKey = null
+    this._ws.close(code, reason)
+  }
+
+  _wipeKeys() {
+    wipe(this._txKey, this._rxKey)
+    this._txKey = null
+    this._rxKey = null
+  }
+
+  // The usage limit was reached: wipe both keys and close the WebSocket. One
+  // already closing may refuse to close again, which changes nothing.
+  _shut() {
+    this._wipeKeys()
+    try { this._ws.close() } catch {}
+  }
 }
 
 // ---------------------------------------------------------------------------
