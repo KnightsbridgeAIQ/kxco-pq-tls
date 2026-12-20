@@ -19,6 +19,14 @@ export class KxcoPqTlsError extends Error {
  */
 export const ERR_KEY_USAGE_LIMIT = 'ERR_KXCO_PQ_TLS_KEY_USAGE_LIMIT'
 
+/**
+ * An initiator asked for transcript-bound keys (`bindTranscript`) and got no
+ * ServerHello agreeing to them: the connection closed, or the deadline passed,
+ * first, or the ServerHello did not echo the request. The likely cause is a
+ * responder on 2.1.0 or earlier. For diagnosis: any original error is `cause`.
+ */
+export const ERR_RESPONDER_CANNOT_BIND_TRANSCRIPT = 'ERR_KXCO_PQ_TLS_RESPONDER_CANNOT_BIND_TRANSCRIPT'
+
 /** The handshake did not complete within its deadline. */
 export const ERR_HANDSHAKE_TIMEOUT = 'ERR_KXCO_PQ_TLS_HANDSHAKE_TIMEOUT'
 
