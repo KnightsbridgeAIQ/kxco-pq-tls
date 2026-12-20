@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.2.1 (2026-12-20)
+
+Dependencies. No source file changed and the API is the same.
+
+- `kxco-post-quantum` dependency floor moves from `^1.14.0` to `^1.15.0`, the current release. It pins `@noble/post-quantum` 0.8.0, and its own `verify` functions still return false on a signature of the wrong length.
+- Development dependency fast-check 4.11.0 to 4.11.1.
+
 ## 2.2.0 (2026-12-20)
 
 **Transcript-bound session keys, `bindTranscript`.** The session keys came from the two shared secrets, with both X25519 public keys as the HKDF salt. When both sides authenticate, the ML-DSA signatures cover the full hellos, but without mutual authentication nothing bound the whole handshake into the keys. With `bindTranscript: true` on the initiator, the HKDF info becomes a label of its own followed by SHA-256(ClientHello || ServerHello), so the keys depend on every byte of both hellos: the version, the flags, the ML-KEM encapsulation key and ciphertext, and both X25519 keys. Raised in #42.
