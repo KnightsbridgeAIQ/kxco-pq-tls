@@ -71,7 +71,7 @@
   },
   "dependencies": {
     "@noble/ciphers": "2.5.0",
-    "@noble/curves": "2.5.0",
+    "@noble/curves": "2.5.1",
     "@noble/hashes": "2.5.1",
     "kxco-post-quantum": "^1.15.0"
   },
