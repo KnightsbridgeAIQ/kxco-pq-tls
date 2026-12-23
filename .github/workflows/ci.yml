@@ -26,6 +26,7 @@ jobs:
           node-version: ${{ matrix.node }}
           cache: npm
       - run: npm ci
+      - run: npm run lint
 
       # The test output goes into the job summary as well as the log. v1.2.2
       # failed on Node 20 and 22 and passed on 24, and the log is only
