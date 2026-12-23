@@ -17,7 +17,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { Duplex } from 'node:stream'
-import fc from 'fast-check'
+import * as fc from 'fast-check'
 import { wrapStream, KxcoPqTlsError } from '../src/index.js'
 
 // Every case runs a full ML-KEM-1024 and X25519 handshake, so a modest run
@@ -108,8 +108,8 @@ async function sendEdited(messages, edit) {
 const messages = (min) => fc.array(fc.uint8Array({ minLength: 1, maxLength: 256, size: 'max' }), { minLength: min, maxLength: 12, size: 'max' })
 const joined = (list) => Buffer.concat(list.map((m) => Buffer.from(m)))
 
-test('the harness fails a property that is false', () => {
-  assert.throws(() => fc.assert(fc.property(fc.integer(), (n) => n + 1 === n), { numRuns: 10 }))
+test('the harness fails a property that is false', async () => {
+  await assert.rejects(fc.assert(fc.property(fc.integer(), (n) => n + 1 === n), { numRuns: 10 }))
 })
 
 test('stream: many messages keep their order, in both directions at once', async () => {

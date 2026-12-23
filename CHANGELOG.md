@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.2.2 (2026-12-23)
+
+Dependencies. No change to the API or its behaviour.
+
+- **`@noble/hashes` 2.5.0 to 2.5.1 and `@noble/curves` 2.5.0 to 2.5.2, pinned exactly.** hashes 2.5.1 fixes BLAKE3 digests for single inputs of 8 GiB or more and BLAKE2 on big-endian platforms; curves 2.5.1 hardens OPRF and rejects identity elements in FROST serialisation, and 2.5.2 fixes compilation under TypeScript 7.1. None of those paths is used here. `@noble/ciphers` 2.5.0 is already the latest.
+- **`kxco-post-quantum` floor moves from `^1.15.0` to `^1.16.2`.** 1.16.1 refuses to sign with a `pqKid` that is not its key's fingerprint, and 1.16.2 takes `@noble/post-quantum` 0.8.1 through the NIST ACVP gate. With the floor raised, this package can no longer be installed beside an older core.
+- **`fast-check` 4.11.1 to 5.0.1 (development only).** In 5.0, `fc.assert` returns a promise and the default export is gone. `test/property.test.js` now imports the namespace and awaits every assertion; without that, a property that failed would have passed unnoticed. The harness self-test, which requires a false property to fail, now awaits the rejection.
+- **CI.** `github/codeql-action/upload-sarif` moves to its current pinned commit.
+
 ## 2.2.1 (2026-12-20)
 
 Dependencies. No source file changed and the API is the same.
