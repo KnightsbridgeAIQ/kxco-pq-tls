@@ -1,6 +1,6 @@
 {
   "name": "kxco-pq-tls",
-  "version": "2.2.1",
+  "version": "2.2.2",
   "description": "Post-quantum encrypted channels for Node.js streams and WebSockets. Hybrid ML-KEM-1024 (NIST FIPS 203) and X25519 key exchange by default, with ML-KEM-768 for older responders, so a recorded session stays closed unless both are broken, with AES-256-GCM records and optional ML-DSA-87 or ML-DSA-65 identity keys.",
   "keywords": [
     "post-quantum",
@@ -71,9 +71,9 @@
   },
   "dependencies": {
     "@noble/ciphers": "2.5.0",
-    "@noble/curves": "2.5.1",
+    "@noble/curves": "2.5.2",
     "@noble/hashes": "2.5.1",
-    "kxco-post-quantum": "^1.15.0"
+    "kxco-post-quantum": "^1.16.2"
   },
   "scripts": {
     "test": "node --test --test-timeout=15000 test/primitives.test.js test/handshake.test.js test/stream.test.js test/websocket.test.js test/property.test.js test/limits.test.js test/binding.test.js",
@@ -85,7 +85,7 @@
     "access": "public"
   },
   "devDependencies": {
-    "fast-check": "4.11.1",
+    "fast-check": "5.0.1",
     "kxco-pq-tls-123": "npm:kxco-pq-tls@1.2.3",
     "kxco-pq-tls-124": "npm:kxco-pq-tls@1.2.4",
     "kxco-pq-tls-140": "npm:kxco-pq-tls@1.4.0"
