@@ -1,0 +1,75 @@
+name: release provenance
+
+# Attaches npm's own provenance to each GitHub Release, as
+# <pkg>-<ver>.sigstore.json (the Sigstore bundle) and <pkg>-<ver>.intoto.jsonl
+# (its DSSE envelope). A reader can then check a release from its GitHub page,
+# and OpenSSF Scorecard's Signed-Releases check has something to read.
+#
+# Nothing is signed here. These are the attestations npm recorded when the
+# publish workflow ran. The name, version and sha512 in each one are compared
+# with the registry before upload, and a mismatch fails the job.
+#
+# It covers the five most recent releases and skips any that already have both
+# files, so a release missed once is picked up on the next run. Run it by hand
+# to backfill. It checks out no code and installs nothing.
+
+on:
+  workflow_run:
+    workflows: [publish]
+    types: [completed]
+  workflow_dispatch:
+
+# Read-only by default. The job below raises only the write access it needs.
+permissions:
+  contents: read
+
+concurrency:
+  group: release-provenance
+
+jobs:
+  attach:
+    name: Attach npm provenance
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    permissions:
+      contents: write   # upload release assets
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Verify and attach
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PKG: kxco-pq-tls
+        run: |
+          set -euo pipefail
+          tags=$(gh release list --limit 5 --json tagName --jq '.[].tagName')
+          for tag in $tags; do
+            ver="${tag#v}"
+            base="${PKG}-${ver}"
+            have=$(gh release view "$tag" --json assets --jq '.assets[].name')
+            if grep -qxF "$base.sigstore.json" <<<"$have" && grep -qxF "$base.intoto.jsonl" <<<"$have"; then
+              echo "$tag: already attached"
+              continue
+            fi
+            # A new version can take a few minutes to appear on the registry.
+            get() { curl -fsS --retry 30 --retry-delay 10 --retry-all-errors "$1" -o "$2"; }
+            get "https://registry.npmjs.org/-/npm/v1/attestations/${PKG}@${ver}" attestations.json
+            get "https://registry.npmjs.org/${PKG}/${ver}" version.json
+            node -e '
+              const fs = require("fs");
+              const [pkg, ver, base] = process.argv.slice(1);
+              const att = JSON.parse(fs.readFileSync("attestations.json", "utf8")).attestations
+                .find((a) => a.predicateType === "https://slsa.dev/provenance/v1");
+              if (!att) throw new Error("no SLSA provenance on npm for " + pkg + "@" + ver);
+              const stmt = JSON.parse(Buffer.from(att.bundle.dsseEnvelope.payload, "base64").toString());
+              const integrity = JSON.parse(fs.readFileSync("version.json", "utf8")).dist.integrity;
+              const sha512 = Buffer.from(integrity.slice("sha512-".length), "base64").toString("hex");
+              const s = stmt.subject[0];
+              if (s.name !== "pkg:npm/" + pkg + "@" + ver || s.digest.sha512 !== sha512)
+                throw new Error("provenance subject does not match the published tarball");
+              fs.writeFileSync(base + ".sigstore.json", JSON.stringify(att.bundle, null, 1));
+              fs.writeFileSync(base + ".intoto.jsonl", JSON.stringify(att.bundle.dsseEnvelope) + "\n");
+            ' "$PKG" "$ver" "$base"
+            gh release upload "$tag" "$base.sigstore.json" "$base.intoto.jsonl" --clobber
+            echo "$tag: attached"
+          done
