@@ -1,7 +1,9 @@
 name: Dependabot auto-merge
 on: pull_request
 
-# Read-only by default. The job below raises only the write access it needs.
+# Read-only by default. The one job that needs to write raises exactly what
+# it needs, so a compromised action in any other step cannot reach further
+# than reading the checkout.
 permissions:
   contents: read
 
@@ -14,17 +16,55 @@ jobs:
     if: github.event.pull_request.user.login == 'dependabot[bot]'
     runs-on: ubuntu-latest
     steps:
-      - name: Refuse major version bumps
+      # Declining to auto-merge is a routine, expected outcome, not a fault, so
+      # it is reported in the log and the run stays green.
+      #
+      # A single update carries its versions in the title. A grouped update does
+      # not: its title gives only the number of updates, and the body has one
+      # "Updates `name` from A to B" line for each. Every line must pass, and
+      # their number must match the title; anything else goes to a person.
+      - name: Decide whether this update may auto-merge
+        id: decide
         env:
           TITLE: ${{ github.event.pull_request.title }}
+          BODY: ${{ github.event.pull_request.body }}
         run: |
-          vers=$(echo "$TITLE" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -2)
-          count=$(echo "$vers" | grep -c . || true)
-          if [ "$count" -ne 2 ]; then echo "cannot parse versions - leaving for human review"; exit 1; fi
-          from=$(echo "$vers" | sed -n 1p | cut -d. -f1)
-          to=$(echo "$vers" | sed -n 2p | cut -d. -f1)
-          if [ "$from" != "$to" ]; then echo "major bump ($from -> $to) - leaving for human review"; exit 1; fi
-      - name: Enable auto-merge (merges when required checks pass)
+          decline () { echo "$1 - leaving for human review"; echo "automerge=no" >> "$GITHUB_OUTPUT"; exit 0; }
+
+          # Under semver a 0.x minor bump may break, so it is treated like a
+          # major one. The principal dependency is 0.x, and @noble/post-quantum
+          # changed its sign/verify argument order within 0.6.x.
+          check () {
+            local re='^v?([0-9]+)\.([0-9]+)\.[0-9]+$' fromMajor fromMinor
+            [[ "$1" =~ $re ]] || decline "cannot parse version '$1'"
+            fromMajor=${BASH_REMATCH[1]}; fromMinor=${BASH_REMATCH[2]}
+            [[ "$2" =~ $re ]] || decline "cannot parse version '$2'"
+            if [ "$fromMajor" != "${BASH_REMATCH[1]}" ]; then decline "major bump ($1 -> $2)"; fi
+            if [ "$fromMajor" = "0" ] && [ "$fromMinor" != "${BASH_REMATCH[2]}" ]; then
+              decline "0.x minor bump ($1 -> $2) is breaking-capable"
+            fi
+            echo "eligible: $1 -> $2"
+          }
+
+          single=' from ([^ ]+) to ([^ ]+)( in .*)?$'
+          grouped=' group .*with ([0-9]+) updates?( |$)'
+          if [[ "$TITLE" =~ $single ]]; then
+            check "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"
+          elif [[ "$TITLE" =~ $grouped ]]; then
+            expected=${BASH_REMATCH[1]}
+            # shellcheck disable=SC2016  # the backticks are literal text
+            updates=$(printf '%s\n' "$BODY" | tr -d '\r' | sed -nE 's/^Updates `[^`]+` from ([^ ]+) to ([^ ]+)$/\1 \2/p')
+            count=$(printf '%s' "$updates" | grep -c . || true)
+            if [ "$count" -eq 0 ] || [ "$count" -ne "$expected" ]; then
+              decline "title says $expected updates, body lists $count"
+            fi
+            while read -r from to; do check "$from" "$to"; done <<< "$updates"
+          else
+            decline "cannot parse title"
+          fi
+          echo "automerge=yes" >> "$GITHUB_OUTPUT"
+      - name: Enable auto-merge (merges when approved and required checks pass)
+        if: steps.decide.outputs.automerge == 'yes'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: gh pr merge --auto --squash "${{ github.event.pull_request.html_url }}"
