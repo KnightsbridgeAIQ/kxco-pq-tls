@@ -15,6 +15,19 @@ updates:
     commit-message:
       prefix: deps
       include: scope
+    # One weekly pull request for routine minor and patch updates. Major
+    # updates, security updates and the cryptographic libraries stay separate,
+    # so each of those is reviewed by itself.
+    groups:
+      npm-dependencies:
+        patterns:
+          - "*"
+        exclude-patterns:
+          - "@noble/*"
+          - "@scure/*"
+        update-types:
+          - minor
+          - patch
 
   - package-ecosystem: github-actions
     directory: "/"
@@ -30,3 +43,8 @@ updates:
     commit-message:
       prefix: ci
       include: scope
+    # One pull request for all action updates, not one each.
+    groups:
+      github-actions:
+        patterns:
+          - "*"
